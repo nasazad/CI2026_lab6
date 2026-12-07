@@ -1,4 +1,6 @@
 
+import math
+
 import z3
 
 from cave import DELTA, START
@@ -90,6 +92,39 @@ class KnowledgeBase:
             self._undecided[key] = len(self.log)
             return None
         return self.facts[key]
+
+    def danger(self, frontier, visited, prior=0.2):
+        """Probability of dying on each frontier square (AIMA 13.6), by enumerating the models of the KB.
+
+        Only the frontier's P and W are enumerated (each model is blocked and the solver asked again). The other
+        unknown squares appear in no percept: their pits sum out with the 0.2 prior (or, when the number of pits
+        is known, hold the remaining ones in comb(len(deep), rest) ways), and the Wumpus, uniform over the
+        squares, can be in any of the deep squares that z3 still allows."""
+        frontier = sorted(frontier)
+        deep = [sq for sq in self.squares if sq not in visited and sq not in frontier]
+        symbols = [self.P[sq] for sq in frontier] + [self.W[sq] for sq in frontier if self.wumpus_alive]
+        deep_wumpus = sum(self.possible(self.W[sq]) for sq in deep) if self.wumpus_alive else 0
+        total, deadly = 0.0, dict.fromkeys(frontier, 0.0)
+        self.solver.push()
+        while (result := self.solver.check()) == z3.sat:
+            model = self.solver.model()
+            value = {s: model.eval(s, model_completion=True) for s in symbols}
+            pits = {sq for sq in frontier if z3.is_true(value[self.P[sq]])}
+            wumpus = {sq for sq in frontier if self.wumpus_alive and z3.is_true(value[self.W[sq]])}
+            if self.pit_count is None:
+                weight = prior ** len(pits) * (1 - prior) ** (len(frontier) - len(pits))
+            else:
+                weight = math.comb(len(deep), self.pit_count - len(pits))
+            if self.wumpus_alive and not wumpus:
+                weight *= deep_wumpus                   # the Wumpus is in one of the deep squares
+            total += weight
+            for square in pits | wumpus:
+                deadly[square] += weight
+            self.solver.add(z3.Or([s != v for s, v in value.items()]))
+        self.solver.pop()
+        if result == z3.unknown:
+            raise RuntimeError('z3 cannot enumerate the models')
+        return {square: deadly[square] / total for square in frontier}
 
     def consequences(self):
         result, implied = self.solver.consequences([], list(self.P.values()) + list(self.W.values()))

@@ -9,8 +9,11 @@ MOVES = ('fwd', 'turn_l', 'turn_r')
 
 class LogicalAgent:
 
-    def __init__(self, size=4, cautious=False, pit_count=None):
-        self.size, self.cautious, self.pit_count = size, cautious, pit_count
+    def __init__(self, size=4, cautious=False, pit_count=None, max_risk=None):
+        # max_risk=None is AIMA's rule: when stuck, walk into the nearest square that may be safe. With a number,
+        # the agent walks into the least dangerous frontier square, and only if z3's model count gives it a
+        # probability of death of at most max_risk; otherwise it goes home.
+        self.size, self.cautious, self.pit_count, self.max_risk = size, cautious, pit_count, max_risk
         self.reset()
 
     def reset(self):
@@ -22,8 +25,10 @@ class LogicalAgent:
         self.goal = None                # why the current plan was made: glitter, explore, shoot, risk, leave
         self.shot_line = None           # the squares the arrow flew through, until its result is told
         self.risky = []                 # squares entered without a proof that they were safe
+        self.danger = {}                # frontier square -> probability of death, when this action computed it
 
     def act(self, sensors):
+        self.danger = {}
         if self.shot_line is not None:
             self.kb.shot(self.shot_line, 'scream' in sensors)
             self.shot_line = None
@@ -50,7 +55,13 @@ class LogicalAgent:
                 return plan + ['shoot'], 'shoot'
         if not self.cautious:
             if targets := {sq for sq in frontier if self.kb.possible(self.kb.ok(sq))}:
-                return self.route(targets, safe | targets), 'risk'
+                if self.max_risk is None:
+                    return self.route(targets, safe | targets), 'risk'
+                self.danger = self.kb.danger(frontier, self.visited)
+                lowest = min(self.danger[sq] for sq in targets)
+                if lowest <= self.max_risk:
+                    targets = {sq for sq in targets if self.danger[sq] <= lowest + 1e-9}
+                    return self.route(targets, safe | targets), 'risk'
         return self.route({START}, safe) + ['climb'], 'leave'
 
     def safe_squares(self, frontier=()):

@@ -19,6 +19,7 @@ SLIDE = [['stench', '-', 'breeze', 'PIT'],
          ['stench', '-', 'breeze', '-'],
          ['-', 'breeze', 'PIT', 'breeze']]
 LAB5_BEST = 988                     # Lab 5: 12 actions, by an agent written or trained for this cave
+MAX_RISK = 0.3                      # the least-risk agent only enters a square that kills with probability <= 0.3
 SIZE = 4
 SQUARES = [(x, y) for y in range(1, SIZE + 1) for x in range(1, SIZE + 1)]
 
@@ -55,6 +56,7 @@ def show_knowledge_base():
 class ModelChecker:
 
     def __init__(self, pit_count=None):
+        self.pit_count = pit_count
         self.bit = {square: 1 << i for i, square in enumerate(SQUARES)}
         self.near = {square: neighbours(square, SIZE) for square in SQUARES}
         self.near_bits = {square: sum(self.bit[n] for n in self.near[square]) for square in SQUARES}
@@ -90,6 +92,19 @@ class ModelChecker:
 
     def wumpus_at(self, square):
         return True if self.wumpus == [square] else (None if square in self.wumpus else False)
+
+    def danger(self, square, prior=0.2):
+        # The same probability by brute force: every pit layout weighted by its prior, the Wumpus uniform
+        bit, others = self.bit[square], len(SQUARES) - 1
+        total = with_pit = 0.0
+        for m in self.layouts:
+            pits = m.bit_count()
+            weight = 1.0 if self.pit_count is not None else prior ** pits * (1 - prior) ** (others - pits)
+            total += weight
+            if m & bit:
+                with_pit += weight
+        wumpus = (square in self.wumpus) / len(self.wumpus) if self.alive else 0.0
+        return 1 - (1 - with_pit / total) * (1 - wumpus)
 
     def compare(self, kb):
         self.update(kb.log)
@@ -137,6 +152,10 @@ def run_episode(agent, cave, checker=None, trace=None, max_actions=1000):
         new = len(agent.kb.log) > told
         if checker is not None and new:
             checker.compare(agent.kb)
+        if checker is not None and agent.danger:
+            checker.update(agent.kb.log)
+            for sq, p in agent.danger.items():
+                assert abs(p - checker.danger(sq)) < 1e-9, (sq, p, checker.danger(sq))
         record = SimpleNamespace(t=t, square=square, heading=heading, sensors=sensors, action=action,
                                  goal=agent.goal, rows=None, caves=None, learned='')
         if trace is not None and new:
@@ -246,11 +265,11 @@ def unwinnable_aima():
     return in_pit, walled
 
 
-def evaluate(caves, cautious, pit_count, checked):
+def evaluate(caves, cautious, pit_count, checked, max_risk=None):
     s = SimpleNamespace(won=0, out=0, pit=0, eaten=0, risks=0, shots=0, kills=0, score=0, actions=0,
                         won_reachable=0, seconds=time.perf_counter())
     for i, cave in enumerate(caves):
-        agent = LogicalAgent(SIZE, cautious=cautious, pit_count=pit_count)
+        agent = LogicalAgent(SIZE, cautious=cautious, pit_count=pit_count, max_risk=max_risk)
         score, actions = run_episode(agent, cave, ModelChecker(pit_count) if i < checked else None)
         won = cave.escaped and cave.has_gold
         s.won += won
@@ -267,7 +286,8 @@ def evaluate(caves, cautious, pit_count, checked):
     return s
 
 
-def random_caves(n, checked, seed):
+def random_caves(n, checked, seed, max_risk=MAX_RISK):
+    policies = (('AIMA (risks)', False, None), (f'risk <= {max_risk:g}', False, max_risk), ('cautious', True, None))
     for kind, (title, pit_count) in GENERATORS.items():
         rng = random.Random(f'{kind}-{seed}')
         caves = [random_cave(rng, kind) for _ in range(n)]
@@ -281,8 +301,8 @@ def random_caves(n, checked, seed):
               f'({100 * reachable / n:.1f}%).')
         print('    policy        gold & out  out, no gold  died: pit  died: Wumpus  mean score  mean actions  '
               'shot  killed  risky moves  fatal  gold if reachable   time')
-        for name, cautious in (('AIMA (risks)', False), ('cautious', True)):
-            s = evaluate(caves, cautious, pit_count, checked)
+        for name, cautious, risk in policies:
+            s = evaluate(caves, cautious, pit_count, checked, risk)
             assert not cautious or s.pit + s.eaten == 0
             deaths = s.pit + s.eaten
             fatal = f'{100 * deaths / s.risks:4.0f}%' if s.risks else '    -'
@@ -300,6 +320,8 @@ def main():
                                                   'checking (default 50, quick 10)')
     parser.add_argument('--seed', type=int, default=0, help='seed of the random caves (default 0)')
     parser.add_argument('--quick', action='store_true', help='fewer caves')
+    parser.add_argument('--max-risk', type=float, default=MAX_RISK,
+                        help=f'highest probability of death the least-risk agent accepts (default {MAX_RISK})')
     args = parser.parse_args()
     n = args.caves or (200 if args.quick else 1000)
     checked = args.check if args.check is not None else (10 if args.quick else 50)
@@ -318,9 +340,10 @@ def main():
     print('Checks passed: z3 agrees with model checking after every new square, and with Solver.consequences.\n')
 
     print(f'=== Random caves: {n} per generator, the first {checked} also checked against model checking ===')
-    random_caves(n, checked, args.seed)
+    random_caves(n, checked, args.seed, args.max_risk)
     print('Checks passed: z3 agrees with model checking, every fact the agents proved is true in the cave, '
-          'deaths\nhappen only on squares entered without a proof of safety, and the cautious agent never dies.')
+          'deaths\nhappen only on squares entered without a proof of safety, the cautious agent never dies, and '
+          "z3's model\ncount gives the same probabilities of death as brute-force model checking.")
     print(f'Total time: {time.perf_counter() - started:.0f} s')
 
 
